@@ -1,0 +1,307 @@
+// Smart Student Schedule & Reminder  (C++17)
+// Build:  g++ -std=c++17 -O2 -pthread smart_schedule.cpp -o smart_schedule
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <ctime>
+#include <fstream>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+using namespace std;
+
+static const char* DAYS[7] = {"Sunday", "Monday", "Tuesday", "Wednesday",
+                              "Thursday", "Friday", "Saturday"};
+static const char* COLORS[] = {"Red", "Blue", "Green", "Orange", "Purple", "Teal"};
+
+// ---------------- Data model (matches the proposal's schema) ----------------
+struct Student { string email, hash, name, university; int semester = 1; };
+struct Course  { int id; string name, code, instructor, color; };
+struct Schedule {                       // Schedules + Reminders (one row each)
+    int id, courseId, day, start, end;  // day: 0=Sunday, times in minutes
+    string room;
+    int alertBefore = 15;               // Alert_Before_Mins
+    bool active = true;                 // Is_Active
+    string note;
+};
+struct Task {
+    int id; string title, type; int priority;   // 1=High 2=Medium 3=Low
+    string deadline; int alertMins; bool done = false, notified = false;
+};
+
+// ---------------- Helpers ----------------
+static string clean(string s) { replace(s.begin(), s.end(), '|', '/'); return s; }
+static string hhmm(int m) {
+    ostringstream o; o << setfill('0') << setw(2) << m / 60 << ":" << setw(2) << m % 60;
+    return o.str();
+}
+static bool parseTime(const string& s, int& m) {
+    int h, mi; char c;
+    istringstream in(s);
+    if (!(in >> h >> c >> mi) || c != ':' || h < 0 || h > 23 || mi < 0 || mi > 59) return false;
+    m = h * 60 + mi; return true;
+}
+static bool parseDateTime(const string& s, time_t& out) {
+    tm t{}; int y, mo, d, h, mi;
+    if (sscanf(s.c_str(), "%d-%d-%d %d:%d", &y, &mo, &d, &h, &mi) != 5) return false;
+    t.tm_year = y - 1900; t.tm_mon = mo - 1; t.tm_mday = d; t.tm_hour = h; t.tm_min = mi;
+    t.tm_isdst = -1; out = mktime(&t); return out != (time_t)-1;
+}
+static string hashPass(const string& p) { return to_string(hash<string>{}("ssr-salt:" + p)); }
+static vector<string> split(const string& s, char d = '|') {
+    vector<string> r; string x; istringstream in(s);
+    while (getline(in, x, d)) r.push_back(x);
+    return r;
+}
+static string ask(const string& q) {
+    cout << q; string s; if (!getline(cin, s)) exit(0); return s;
+}
+static int askInt(const string& q, int lo, int hi) {
+    while (true) {
+        string s = ask(q);
+        try { int v = stoi(s); if (v >= lo && v <= hi) return v; } catch (...) {}
+        cout << "  Enter a number between " << lo << " and " << hi << ".\n";
+    }
+}
+static int askTime(const string& q) {
+    int m; while (true) { if (parseTime(ask(q), m)) return m; cout << "  Use HH:MM (24h).\n"; }
+}
+
+// ---------------- App state ----------------
+struct App {
+    Student me;
+    vector<Course> courses; vector<Schedule> slots; vector<Task> tasks;
+    mutex mtx; set<string> fired;
+
+    string file() const { return "user_" + me.email + ".db"; }
+
+    void save() {
+        ofstream f(file());
+        for (auto& c : courses) f << "C|" << c.id << "|" << c.name << "|" << c.code << "|" << c.instructor << "|" << c.color << "\n";
+        for (auto& s : slots)   f << "S|" << s.id << "|" << s.courseId << "|" << s.day << "|" << s.start << "|" << s.end << "|" << s.room << "|" << s.alertBefore << "|" << s.active << "|" << s.note << "\n";
+        for (auto& t : tasks)   f << "T|" << t.id << "|" << t.title << "|" << t.type << "|" << t.priority << "|" << t.deadline << "|" << t.alertMins << "|" << t.done << "|" << t.notified << "\n";
+    }
+    void load() {
+        courses.clear(); slots.clear(); tasks.clear();
+        ifstream f(file()); string line;
+        while (getline(f, line)) {
+            auto p = split(line);
+            try {
+                if (p[0] == "C" && p.size() >= 6) courses.push_back({stoi(p[1]), p[2], p[3], p[4], p[5]});
+                else if (p[0] == "S" && p.size() >= 9) slots.push_back({stoi(p[1]), stoi(p[2]), stoi(p[3]), stoi(p[4]), stoi(p[5]), p[6], stoi(p[7]), p[8] == "1", p.size() > 9 ? p[9] : ""});
+                else if (p[0] == "T" && p.size() >= 9) tasks.push_back({stoi(p[1]), p[2], p[3], stoi(p[4]), p[5], stoi(p[6]), p[7] == "1", p[8] == "1"});
+            } catch (...) {}
+        }
+    }
+    template <class V> int nextId(const V& v) { int m = 0; for (auto& x : v) m = max(m, x.id); return m + 1; }
+    Course* course(int id) { for (auto& c : courses) if (c.id == id) return &c; return nullptr; }
+    string cname(int id) { auto c = course(id); return c ? c->name + " (" + c->code + ")" : "?"; }
+};
+
+// ---------------- Accounts (FR-01) ----------------
+static vector<Student> loadUsers() {
+    vector<Student> u; ifstream f("users.db"); string line;
+    while (getline(f, line)) {
+        auto p = split(line);
+        if (p.size() >= 5) u.push_back({p[0], p[1], p[2], p[3], atoi(p[4].c_str())});
+    }
+    return u;
+}
+static void saveUsers(const vector<Student>& u) {
+    ofstream f("users.db");
+    for (auto& s : u) f << s.email << "|" << s.hash << "|" << s.name << "|" << s.university << "|" << s.semester << "\n";
+}
+static bool authenticate(App& app) {
+    auto users = loadUsers();
+    cout << "\n1) Log in\n2) Register\n3) Exit\n";
+    int ch = askInt("> ", 1, 3);
+    if (ch == 3) exit(0);
+    string email = clean(ask("Email: "));
+    string pass = ask("Password: ");
+    if (ch == 2) {
+        for (auto& u : users) if (u.email == email) { cout << "Email already registered.\n"; return false; }
+        if (email.empty() || pass.size() < 4) { cout << "Need an email and a password of 4+ characters.\n"; return false; }
+        Student s{email, hashPass(pass), clean(ask("Full name: ")), clean(ask("University: ")), askInt("Semester (1-12): ", 1, 12)};
+        users.push_back(s); saveUsers(users); app.me = s;
+        return true;
+    }
+    for (auto& u : users) if (u.email == email && u.hash == hashPass(pass)) { app.me = u; return true; }
+    cout << "Wrong email or password.\n"; return false;
+}
+
+// ---------------- Timetable views (FR-03) ----------------
+static void printDay(App& a, int day) {
+    vector<Schedule*> v;
+    for (auto& s : a.slots) if (s.day == day) v.push_back(&s);
+    sort(v.begin(), v.end(), [](auto x, auto y) { return x->start < y->start; });
+    cout << "== " << DAYS[day] << " ==\n";
+    if (v.empty()) cout << "  (no classes)\n";
+    for (auto s : v) {
+        auto c = a.course(s->courseId);
+        cout << "  [#" << s->id << "] " << hhmm(s->start) << "-" << hhmm(s->end) << "  "
+             << a.cname(s->courseId) << " | Room " << s->room
+             << " | " << (c ? c->instructor : "") << " | " << (c ? c->color : "")
+             << " | Alert " << (s->active ? to_string(s->alertBefore) + "m before" : "off") << "\n";
+    }
+}
+static void listCourses(App& a) {
+    if (a.courses.empty()) cout << "  (no courses yet)\n";
+    for (auto& c : a.courses)
+        cout << "  [#" << c.id << "] " << c.name << " (" << c.code << ") - " << c.instructor << " - " << c.color << "\n";
+}
+static void listTasks(App& a) {
+    vector<Task*> v; for (auto& t : a.tasks) v.push_back(&t);
+    sort(v.begin(), v.end(), [](auto x, auto y) { return x->deadline < y->deadline; });
+    if (v.empty()) cout << "  (no tasks)\n";
+    const char* pr[] = {"", "High", "Medium", "Low"};
+    for (auto t : v)
+        cout << "  [#" << t->id << "] " << (t->done ? "[x] " : "[ ] ") << t->type << ": " << t->title
+             << " | due " << t->deadline << " | " << pr[t->priority] << " | alert " << t->alertMins << "m before\n";
+}
+
+// ---------------- Smart Reminder Engine (FR-04, FR-05) ----------------
+static void notify(const string& title, const string& body) {
+    cout << "\a\n┌─────────── NOTIFICATION ───────────\n│ " << title << "\n│ " << body
+         << "\n└────────────────────────────────────\n> " << flush;
+}
+static void reminderLoop(App* a, atomic<bool>* stop) {
+    while (!*stop) {
+        {
+            lock_guard<mutex> lk(a->mtx);
+            time_t now = time(nullptr); tm lt = *localtime(&now);
+            int nowMin = lt.tm_hour * 60 + lt.tm_min;
+            char dbuf[16]; strftime(dbuf, sizeof dbuf, "%Y-%m-%d", &lt);
+            for (auto& s : a->slots) {
+                if (!s.active || s.day != lt.tm_wday) continue;
+                int fireAt = s.start - s.alertBefore;
+                string key = string(dbuf) + "#" + to_string(s.id);
+                if (nowMin >= fireAt && nowMin < s.start && !a->fired.count(key)) {
+                    a->fired.insert(key);
+                    notify("Class in " + to_string(s.start - nowMin) + " min",
+                           a->cname(s.courseId) + " at " + hhmm(s.start) + ", Room " + s.room +
+                               (s.note.empty() ? "" : " - " + s.note));
+                }
+            }
+            bool dirty = false;
+            for (auto& t : a->tasks) {
+                time_t dl;
+                if (t.done || t.notified || !parseDateTime(t.deadline, dl)) continue;
+                if (now >= dl - t.alertMins * 60) {
+                    t.notified = dirty = true;
+                    notify(t.type + " reminder", t.title + " - due " + t.deadline);
+                }
+            }
+            if (dirty) a->save();
+        }
+        for (int i = 0; i < 20 && !*stop; ++i) this_thread::sleep_for(chrono::seconds(1));
+    }
+}
+
+// ---------------- Actions ----------------
+static void addCourse(App& a) {
+    Course c; c.id = a.nextId(a.courses);
+    c.name = clean(ask("Course name: ")); c.code = clean(ask("Course code: "));
+    c.instructor = clean(ask("Instructor: "));
+    for (int i = 0; i < 6; ++i) cout << "  " << i + 1 << ") " << COLORS[i] << "\n";
+    c.color = COLORS[askInt("Color: ", 1, 6) - 1];
+    lock_guard<mutex> lk(a.mtx); a.courses.push_back(c); a.save();
+    cout << "Course added.\n";
+}
+static void deleteCourse(App& a) {
+    listCourses(a); if (a.courses.empty()) return;
+    int id = askInt("Course id to delete (0 cancel): ", 0, 1 << 30); if (!id) return;
+    lock_guard<mutex> lk(a.mtx);
+    a.courses.erase(remove_if(a.courses.begin(), a.courses.end(), [&](auto& c) { return c.id == id; }), a.courses.end());
+    a.slots.erase(remove_if(a.slots.begin(), a.slots.end(), [&](auto& s) { return s.courseId == id; }), a.slots.end());
+    a.save(); cout << "Deleted (and its class times).\n";
+}
+static void addSlot(App& a) {
+    if (a.courses.empty()) { cout << "Add a course first.\n"; return; }
+    listCourses(a);
+    Schedule s; s.id = a.nextId(a.slots);
+    s.courseId = askInt("Course id: ", 1, 1 << 30);
+    if (!a.course(s.courseId)) { cout << "No such course.\n"; return; }
+    for (int i = 0; i < 7; ++i) cout << "  " << i << ") " << DAYS[i] << "\n";
+    s.day = askInt("Day: ", 0, 6);
+    s.start = askTime("Start (HH:MM): "); s.end = askTime("End (HH:MM): ");
+    if (s.end <= s.start) { cout << "End must be after start.\n"; return; }
+    s.room = clean(ask("Room / Lab: "));
+    cout << "  Alert: 1) 15 min  2) 30 min  3) 1 hour  4) none\n";
+    int r = askInt("Choice: ", 1, 4);
+    s.alertBefore = r == 1 ? 15 : r == 2 ? 30 : 60; s.active = r != 4;
+    s.note = clean(ask("Note (optional): "));
+    lock_guard<mutex> lk(a.mtx); a.slots.push_back(s); a.save();
+    cout << "Class time added.\n";
+}
+static void manageSlots(App& a) {
+    for (int d = 0; d < 7; ++d) printDay(a, d);
+    int id = askInt("Class id (0 cancel): ", 0, 1 << 30); if (!id) return;
+    cout << "1) Delete  2) Toggle reminder  3) Change alert minutes\n";
+    int ch = askInt("> ", 1, 3);
+    lock_guard<mutex> lk(a.mtx);
+    for (size_t i = 0; i < a.slots.size(); ++i) if (a.slots[i].id == id) {
+        if (ch == 1) a.slots.erase(a.slots.begin() + i);
+        else if (ch == 2) a.slots[i].active = !a.slots[i].active;
+        else a.slots[i].alertBefore = askInt("Minutes before: ", 1, 600);
+        a.save(); cout << "Done.\n"; return;
+    }
+    cout << "Not found.\n";
+}
+static void addTask(App& a) {
+    Task t; t.id = a.nextId(a.tasks);
+    cout << "1) Exam  2) Quiz  3) Assignment\n";
+    const char* types[] = {"Exam", "Quiz", "Assignment"}; t.type = types[askInt("Type: ", 1, 3) - 1];
+    t.title = clean(ask("Title: "));
+    cout << "1) High  2) Medium  3) Low\n"; t.priority = askInt("Priority: ", 1, 3);
+    time_t dl;
+    while (true) { t.deadline = ask("Deadline (YYYY-MM-DD HH:MM): "); if (parseDateTime(t.deadline, dl)) break; cout << "  Bad format.\n"; }
+    t.alertMins = askInt("Remind how many minutes before: ", 1, 100000);
+    lock_guard<mutex> lk(a.mtx); a.tasks.push_back(t); a.save();
+    cout << "Task added.\n";
+}
+static void manageTasks(App& a) {
+    listTasks(a); if (a.tasks.empty()) return;
+    int id = askInt("Task id (0 cancel): ", 0, 1 << 30); if (!id) return;
+    cout << "1) Mark done  2) Delete\n"; int ch = askInt("> ", 1, 2);
+    lock_guard<mutex> lk(a.mtx);
+    for (size_t i = 0; i < a.tasks.size(); ++i) if (a.tasks[i].id == id) {
+        if (ch == 1) a.tasks[i].done = true; else a.tasks.erase(a.tasks.begin() + i);
+        a.save(); cout << "Done.\n"; return;
+    }
+    cout << "Not found.\n";
+}
+
+int main() {
+    App app;
+    cout << "=== Smart Student Schedule & Reminder ===\n";
+    while (!authenticate(app)) {}
+    app.load();
+    cout << "\nWelcome, " << app.me.name << " (" << app.me.university << ", semester " << app.me.semester << ")\n";
+
+    atomic<bool> stop{false};
+    thread engine(reminderLoop, &app, &stop);
+
+    while (true) {
+        cout << "\n1) Today   2) Week   3) Add course   4) Delete course\n"
+                "5) Add class time   6) Manage class times\n"
+                "7) Add task/exam   8) Manage tasks   9) Logout\n";
+        int ch = askInt("> ", 1, 9);
+        if (ch == 9) break;
+        if (ch == 1) { time_t n = time(nullptr); lock_guard<mutex> lk(app.mtx); printDay(app, localtime(&n)->tm_wday); }
+        else if (ch == 2) { lock_guard<mutex> lk(app.mtx); for (int d = 0; d < 7; ++d) printDay(app, d); }
+        else if (ch == 3) addCourse(app);
+        else if (ch == 4) deleteCourse(app);
+        else if (ch == 5) addSlot(app);
+        else if (ch == 6) manageSlots(app);
+        else if (ch == 7) addTask(app);
+        else if (ch == 8) manageTasks(app);
+    }
+    stop = true; engine.join();
+    cout << "Goodbye!\n";
+}
